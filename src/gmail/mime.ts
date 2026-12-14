@@ -2,6 +2,7 @@
 import { MessagingError } from "../errors.ts";
 import type { RawEmailInput } from "../types/gmail.ts";
 import type { AttachmentRef, Message, Participant } from "../types/messaging.ts";
+import { plainDiffersFromVisible, type VisibleText, visibleTextFromHtml } from "./html.ts";
 
 type MimeHeader = { name?: unknown; value?: unknown };
 type MimeBody = { data?: unknown; size?: unknown; attachmentId?: unknown };
@@ -81,6 +82,7 @@ function decodeBase64Url(data: string, charset = "utf-8"): string {
   }
 }
 
+/** Regex tag strip. Only a fallback now: it keeps hidden text, so its use is flagged as html_parse_failed. */
 function stripHtml(html: string): string {
   return html
     .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
@@ -156,6 +158,46 @@ function parseSentAt(payload: unknown, internalDate: unknown): string {
   return "";
 }
 
+export type BodyText = {
+  text: string;
+  /** Flags for the agent, such as "hidden_html_removed:3", "plain_html_mismatch" or "html_parse_failed". */
+  warnings: string[];
+  /** The plain part said things the visible HTML does not, so the visible HTML text was used. */
+  partsDiffer: boolean;
+  /** The HTML could not be parsed and the regex tag strip was used. */
+  htmlParseFailed: boolean;
+};
+
+function tryVisible(html: string): VisibleText | undefined {
+  try {
+    return visibleTextFromHtml(html);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Chooses the text the agent sees: what the reader sees in Gmail, which renders the HTML part.
+ * The plain part is kept when it matches the visible HTML, and replaced when it says more.
+ */
+export function selectBodyText(plain: string | undefined, html: string | undefined, snippet?: string): BodyText {
+  const warnings: string[] = [];
+  if (html === undefined) return { text: plain ?? snippet ?? "", warnings, partsDiffer: false, htmlParseFailed: false };
+
+  const visible = tryVisible(html);
+  if (!visible) {
+    warnings.push("html_parse_failed");
+    return { text: plain ?? stripHtml(html), warnings, partsDiffer: false, htmlParseFailed: true };
+  }
+  if (visible.hiddenRemoved > 0) warnings.push(`hidden_html_removed:${visible.hiddenRemoved}`);
+  if (plain === undefined) return { text: visible.text, warnings, partsDiffer: false, htmlParseFailed: false };
+  if (plainDiffersFromVisible(plain, visible.comparisonText)) {
+    warnings.push("plain_html_mismatch");
+    return { text: visible.text, warnings, partsDiffer: true, htmlParseFailed: false };
+  }
+  return { text: plain, warnings, partsDiffer: false, htmlParseFailed: false };
+}
+
 /** Converts a Gmail REST API v1 Message resource into the unified Message shape. */
 export function parseGmailMessage(raw: Record<string, unknown>): Message {
   const payload = isRecord(raw.payload) ? (raw.payload as MimePart) : {};
@@ -164,7 +206,7 @@ export function parseGmailMessage(raw: Record<string, unknown>): Message {
 
   const labels = Array.isArray(raw.labelIds) ? raw.labelIds.filter((v): v is string => typeof v === "string") : [];
   const bcc = parseAddressList(mimeHeader(payload, "Bcc"));
-  const text = walked.plain ?? (walked.html ? stripHtml(walked.html) : undefined) ?? str(raw.snippet) ?? "";
+  const body = selectBodyText(walked.plain, walked.html, str(raw.snippet));
   const extra = bcc.length ? { bcc } : undefined;
 
   return {
@@ -174,7 +216,8 @@ export function parseGmailMessage(raw: Record<string, unknown>): Message {
     to: parseAddressList(mimeHeader(payload, "To")),
     cc: parseAddressList(mimeHeader(payload, "Cc")),
     subject: mimeHeader(payload, "Subject"),
-    text,
+    text: body.text,
+    ...(body.warnings.length ? { contentWarnings: body.warnings } : {}),
     sentAt: parseSentAt(payload, raw.internalDate),
     outgoing: labels.includes("SENT"),
     attachments: walked.attachments,

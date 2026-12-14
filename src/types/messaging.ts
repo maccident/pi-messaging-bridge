@@ -27,6 +27,8 @@ export type Message = {
   outgoing: boolean;
   attachments: AttachmentRef[];
   labels?: string[];
+  /** Set when the body needed cleaning: hidden HTML removed, plain/HTML parts differing, or HTML that failed to parse. */
+  contentWarnings?: string[];
   extra?: Record<string, unknown>;
 };
 
